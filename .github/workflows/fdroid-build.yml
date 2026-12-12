@@ -80,6 +80,11 @@ on:
         required: false
         default: false
         type: boolean
+      scan:
+        description: "run fdroidserver's scanner after prebuild"
+        required: false
+        default: true
+        type: boolean
       strict_scan:
         description: "fail when the scanner finds anything"
         required: false
