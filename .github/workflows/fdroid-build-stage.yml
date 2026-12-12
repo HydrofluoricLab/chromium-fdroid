@@ -183,7 +183,8 @@ jobs:
           STAGE: ${{ inputs.resume_from == '' && inputs.stage || 0 }}
           VERSION: ${{ inputs.version }}
           CPU: ${{ inputs.cpu }}
-          SCAN: ${{ inputs.scan }}
+          # strict_scan implies the scan (release.yml relies on it).
+          SCAN: ${{ inputs.scan || inputs.strict_scan }}
           STRICT_SCAN: ${{ inputs.strict_scan && '1' || '' }}
           NINJA_MINUTES: ${{ inputs.ninja_minutes }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}

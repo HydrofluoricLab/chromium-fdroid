@@ -173,6 +173,7 @@ jobs:
       version: ${{ needs.check.outputs.version }}
       ref: ${{ needs.ref.outputs.sha }}
       toolchain_here: true
+      scan: true
       strict_scan: true
 
   tag:
