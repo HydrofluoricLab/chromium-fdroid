@@ -165,7 +165,7 @@ EXPAND_FLAG_FILES = """
 
 
 def public_api_only(java):
-    """CustomD8/CustomR8 use two classes from R8's internal utils package.
+    """CustomD8/CustomR8 (ChromeD8/ChromeR8 from 159) use two classes from R8's internal utils package.
     Google's own r8.jar keeps their names; the released jar on Maven is
     minified, so only R8's public API can be used: ProgramResource.fromBytes
     (same arguments as OneShotByteResource.create) and a local flag-file
@@ -173,11 +173,16 @@ def public_api_only(java):
     s = open(java).read()
     s = re.sub(r'^import com\.android\.tools\.r8\.utils\.(FlagFile|OneShotByteResource);\n', '', s, flags=re.M)
     s = s.replace('OneShotByteResource.create(', 'ProgramResource.fromBytes(')
+    # ChromeR8's --disassemble subcommand needs a class that the Maven
+    # release does not have; nothing in the build uses it.
+    s = re.sub(r'^import com\.android\.tools\.r8\.Disassemble;\n', '', s, flags=re.M)
+    s = re.sub(r'Disassemble\.main\(argList\.toArray\(new String\[0\]\)\);\s*return;',
+               'throw new UnsupportedOperationException("--disassemble is not available in this build");', s)
     if 'FlagFile.expandFlagFiles(args, null)' in s:
         s = s.replace('FlagFile.expandFlagFiles(args, null)', 'expandFlagFiles(args)')
         end = s.rstrip().rfind('}')
         s = s[:end].rstrip() + '\n' + EXPAND_FLAG_FILES
-    left = re.findall(r'com\.android\.tools\.r8\.utils\.\w+|FlagFile\.|OneShotByteResource', s)
+    left = re.findall(r'com\.android\.tools\.r8\.utils\.\w+|FlagFile\.|OneShotByteResource|\bDisassemble\.', s)
     if left:
         sys.exit(f'{java}: still uses R8 internals: {sorted(set(left))}')
     with open(java, 'w') as f:
@@ -210,26 +215,38 @@ def swap_r8(src, version=None):
 
     # custom_d8.jar / custom_r8.jar: small wrappers checked into Chromium as
     # jars; build them from their sources against the r8.jar now in place.
-    for name, cls in (('custom_d8', 'CustomD8'), ('custom_r8', 'CustomR8')):
+    # Until 158 CustomD8/CustomR8; from 159 ChromeD8/ChromeR8, and ChromeR8
+    # calls ChromeD8 and build/android/stacktrace's FlushingReTrace. As in
+    # Chromium's jars, each holds only its own classes (-implicit:none),
+    # except that from 160 custom_d8.jar also holds build/android's
+    # StoredZipWriter (third_party/r8/BUILD.gn: dist_jar("custom_d8")).
+    pkg = os.path.join(src, 'third_party/r8/java/src')
+    build_java = os.path.join(src, 'build/android/java/src')
+    sourcepath = ':'.join((pkg, os.path.join(src, 'build/android/stacktrace/java'), build_java))
+    stored_zip_writer = os.path.join(build_java, 'org/chromium/build/StoredZipWriter.java')
+    for name, classes in (('custom_d8', ('CustomD8', 'ChromeD8')), ('custom_r8', ('CustomR8', 'ChromeR8'))):
+        found = [c for c in classes if os.path.exists(os.path.join(pkg, f'org/chromium/build/{c}.java'))]
+        if len(found) != 1:
+            sys.exit(f'r8: expected one of {classes} in {pkg}/org/chromium/build, found {found}')
+        cls = found[0]
         tmp = tempfile.mkdtemp()
-        java = os.path.join(src, f'third_party/r8/java/src/org/chromium/build/{cls}.java')
+        java = os.path.join(pkg, f'org/chromium/build/{cls}.java')
         public_api_only(java)
-        subprocess.run([os.path.join(jdk, 'javac'), '-nowarn', '-cp', r8, '-d', tmp, java], check=True)
+        javas = [java]
+        if name == 'custom_d8' and os.path.exists(stored_zip_writer):
+            javas.append(stored_zip_writer)
+        subprocess.run([os.path.join(jdk, 'javac'), '-nowarn', '-cp', r8, '-sourcepath', sourcepath,
+                        '-implicit:none', '-d', tmp] + javas, check=True)
         jar_from_dir(tmp, os.path.join(src, f'third_party/r8/{name}.jar'))
         shutil.rmtree(tmp)
-        print(f'r8: rebuilt third_party/r8/{name}.jar from {cls}.java', file=sys.stderr)
+        print(f'r8: rebuilt third_party/r8/{name}.jar from '
+              f'{", ".join(os.path.basename(j) for j in javas)}', file=sys.stderr)
 
-    # The native-image custom_d8 was built from Google's r8.jar: run the jar.
-    sub_once(os.path.join(src, 'build/android/gyp/dex.py'),
-             r"use_custom_d8_binary = \(\n\s+not options\.skip_custom_d8\n\s+and sys\.platform == 'linux'\n"
-             r"\s+and platform\.machine\(\) == 'x86_64'\n\s+\)",
-             'use_custom_d8_binary = False')
-    sub_once(os.path.join(src, 'build/config/android/internal_rules.gni'),
-             r'^\s*_custom_d8_binary_path,\n', '')
-    sub_once(os.path.join(src, 'build/config/android/internal_rules.gni'),
-             r'^_custom_d8_binary_path = .*\n', '')
-    remove(os.path.join(src, 'third_party/r8/cipd/bin/custom_d8'))
-    print('r8: dex.py runs CustomD8 from the jars; removed cipd/bin/custom_d8', file=sys.stderr)
+    # The native-images in cipd/bin (custom_d8 in 158; chrome_d8 and chrome_r8
+    # from 159) were built from Google's r8.jar: dex.py and proguard.py run the
+    # jars instead (fdroid/no_native_images.py).
+    for name in ('custom_d8', 'chrome_d8', 'chrome_r8'):
+        remove(os.path.join(src, f'third_party/r8/cipd/bin/{name}'))
     global_synthetics(src, jdk, r8)
 
 

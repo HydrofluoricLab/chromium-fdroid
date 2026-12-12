@@ -59,7 +59,7 @@ echo "== $JOBS parallel jobs ($(nproc) CPUs, $(awk '/^MemTotal:/ { print int($2 
 # Impress out, the small patches, the prebuilt Java build tools from Maven
 # Central and Google Maven, and no Google sysroot.
 VARIANT="androidx=release stubs genstubs gms=microg drop=playcore,mlkit,impress gnargs
-  patch=cast,shape,castoff,status,fido,nogms tools=r8,turbine,aapt2,protoc,kotlinc nosysroot"
+  patch=cast,shape,castoff,status,fido,nogms,nofre,credman tools=r8,turbine,aapt2,protoc,kotlinc nosysroot"
 TOOLS_FROM_SOURCE="gperf esbuild tsc rollup-wasm golang"
 
 depot_tools() {
@@ -251,6 +251,10 @@ maven_libs.placeholder(sys.argv[1], sys.argv[2], "com_google_ar_core", "aar")' \
   echo "== F-Droid variant"
   # shellcheck disable=SC2086
   python3 .github/scripts/gms_variant.py src "$(echo $VARIANT)" > variant.gn
+  # Every Java tool on the JVM: the GraalVM native-images Chromium runs on
+  # linux-x64 are built from the jars build replaces. After gms_variant.py,
+  # whose tools= swaps handle turbine and kotlinc.
+  python3 -I fdroid/no_native_images.py src
 
   echo "== gn gen ($cpu, $PACKAGE_NAME)"
   mkdir -p src/out/Default
@@ -269,8 +273,18 @@ use_mold = false
 dcheck_always_on = false
 chrome_public_manifest_package = "$PACKAGE_NAME"
 debuggable_apks = false
+use_dummy_lastchange = false
 ARGS
   cat variant.gn >> src/out/Default/args.gn
+  # chrome://version's Revision: non-official builds default to
+  # LASTCHANGE.dummy (all zeros). The real LASTCHANGE comes from the tag's
+  # commit (gclient's lastchange hook), so it does not depend on the machine.
+  grep -q '^LASTCHANGE=[0-9a-f]\{40\}-' src/build/util/LASTCHANGE &&
+    ! grep -q '^LASTCHANGE=0\{40\}' src/build/util/LASTCHANGE || {
+    echo "src/build/util/LASTCHANGE is missing or all zeros" >&2
+    exit 1
+  }
+  cat src/build/util/LASTCHANGE
   (cd src && buildtools/linux64/gn gen out/Default)
   touch src/out/Default/.fdroid-configured
 }

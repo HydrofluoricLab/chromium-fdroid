@@ -98,21 +98,24 @@ def main():
     )
 
     # With OWN_TOOLS_URL set (e.g. file:///.../upstream-src), libxml2 and zstd
-    # are taken from there: tarballs downloaded from their upstream projects
-    # instead of the copies on Google's storage.
+    # (and mimalloc from Chromium 160) are taken from there: tarballs
+    # downloaded from their upstream projects instead of the copies on
+    # Google's storage. toolchain_debian.sh downloads one for each
+    # *_VERSION in build.py.
     if os.environ.get('OWN_TOOLS_URL'):
         old = "DownloadAndUnpack(CDS_URL + '/tools/' + zip_name, dirs.unzip_dir)"
         new = "DownloadAndUnpack(os.environ['OWN_TOOLS_URL'] + '/' + zip_name, dirs.unzip_dir)"
         with open(build_py) as f:
             text = f.read()
-        if text.count(new) == 2 and old not in text:
-            print(f'already patched {build_py}: libxml2 and zstd from OWN_TOOLS_URL')
-        elif text.count(old) != 2:
+        if text.count(new) >= 2 and old not in text:
+            print(f'already patched {build_py}: {text.count(new)} third-party sources from OWN_TOOLS_URL')
+        elif text.count(old) < 2:
             sys.exit(f'{build_py}: expected the libxml2 and zstd downloads')
         else:
+            n = text.count(old)
             with open(build_py, 'w') as f:
                 f.write(text.replace(old, new))
-            print(f'patched {build_py}: libxml2 and zstd from OWN_TOOLS_URL')
+            print(f'patched {build_py}: {n} third-party sources from OWN_TOOLS_URL')
 
     if '--rust' in sys.argv[2:]:
         patch(
@@ -122,13 +125,15 @@ def main():
             "        '--host-cc=' + os.environ['HOST_CC'],\n"
             "        '--host-cxx=' + os.environ['HOST_CXX'],\n",
         )
-        # Chromium only needs cc_bindings_from_rs; rs_bindings_from_cc also
-        # needs Abseil and nothing in Chromium uses it yet.
-        patch(
-            os.path.join(src, 'tools/rust/build_crubit.py'),
-            'ENABLE_BUILDING_RS_BINDINGS_FROM_CC = True\n',
-            'ENABLE_BUILDING_RS_BINDINGS_FROM_CC = False\n',
-        )
+        # Until 159 Chromium only needs cc_bindings_from_rs; rs_bindings_from_cc
+        # also needs Abseil and nothing in Chromium uses it. From 160 there is
+        # no switch: build_crubit.py builds both (Abseil from source, as
+        # upstream), and build/rust/rust_api_from_cpp.gni uses
+        # rs_bindings_from_cc.
+        crubit = os.path.join(src, 'tools/rust/build_crubit.py')
+        if 'ENABLE_BUILDING_RS_BINDINGS_FROM_CC' in open(crubit).read():
+            patch(crubit, 'ENABLE_BUILDING_RS_BINDINGS_FROM_CC = True\n',
+                  'ENABLE_BUILDING_RS_BINDINGS_FROM_CC = False\n')
         # With OWN_NCURSESW_DIR set (e.g. to Debian's libncurses-dev, see
         # toolchain_debian.sh), use it instead of the CIPD static build.
         patch(

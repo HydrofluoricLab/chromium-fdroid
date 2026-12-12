@@ -51,7 +51,11 @@ Usage: gms_variant.py <src dir> <spec>
                  services Binder calls fail instead of using GmsClient),
                  nogms (never use Play services even when installed:
                  ExternalAuthUtils reports them missing, location uses
-                 Android's LocationManager).
+                 Android's LocationManager), nofre (no first-run screens: no
+                 Terms of Service page, metrics reporting stays off),
+                 credman (passkeys through Android 14+'s Credential Manager,
+                 e.g. a password manager app, without the Play services
+                 version check that otherwise switches it off).
 
   nosysroot      Build the host tools against the build machine's own system
                  instead of Chromium's prebuilt Debian sysroot: prints
@@ -436,13 +440,27 @@ def apply_patches(src, names):
         print('patched shape_detection: no Vision API', file=sys.stderr)
     if 'castoff' in names:
         path = os.path.join(src, 'components/media_router/browser/android/java/src/org/chromium/components/media_router/BrowserMediaRouter.java')
-        patch_file(path, 'public void addProviders(MediaRouteManager manager) {\n',
-                   'public void addProviders(MediaRouteManager manager) {\n'
-                   '                    if (true) return; // F-Droid build: no Cast.\n')
+        if 'public void addProviders(MediaRouteManager manager) {\n' in open(path).read():
+            # Until 158: a MediaRouteProvider.Factory adds them.
+            patch_file(path, 'public void addProviders(MediaRouteManager manager) {\n',
+                       'public void addProviders(MediaRouteManager manager) {\n'
+                       '                    if (true) return; // F-Droid build: no Cast.\n')
+        else:
+            # From 159: create() adds them itself.
+            patch_file(path, '        BrowserMediaRouter router = new BrowserMediaRouter(nativeMediaRouterAndroidBridge);\n',
+                       '        BrowserMediaRouter router = new BrowserMediaRouter(nativeMediaRouterAndroidBridge);\n'
+                       '        if (true) return router; // F-Droid build: no Cast.\n')
         print('patched BrowserMediaRouter: no Cast route providers', file=sys.stderr)
     if 'status' in names:
         path = os.path.join(src, 'chrome/browser/password_manager/android/java/src/org/chromium/chrome/browser/password_manager/PasswordManagerAndroidBackendUtil.java')
-        patch_file(path, '((ApiException) exception).getStatus().getConnectionResult();', 'null;')
+        # 158: ((ApiException) exception).getStatus()..., 159: apiException.getStatus()...
+        s = open(path).read()
+        new, n = re.subn(r'(\(\(ApiException\) exception\)|apiException)\.getStatus\(\)\.getConnectionResult\(\);',
+                         'null;', s)
+        if n != 1:
+            sys.exit(f'{path}: expected 1 getStatus().getConnectionResult(), found {n}')
+        with open(path, 'w') as f:
+            f.write(new)
         print('patched PasswordManagerAndroidBackendUtil: no getConnectionResult()', file=sys.stderr)
     if 'nogms' in names:
         # Never use Google Play services, even when the device has them (the
@@ -459,6 +477,36 @@ def apply_patches(src, names):
         lp = os.path.join(src, 'services/device/geolocation/android/java/src/org/chromium/device/geolocation/LocationProviderFactory.java')
         patch_file(lp, '        if (sUseGmsCoreLocationProvider\n', '        if (false && sUseGmsCoreLocationProvider\n')
         print('patched ExternalAuthUtils and LocationProviderFactory: never use Play services', file=sys.stderr)
+    if 'nofre' in names:
+        # No first-run experience: it shows Google's Terms of Service and a
+        # metrics opt-in, both on by default. Mark the flow complete instead
+        # (a Java pref; FirstRunUtils.cacheFirstRunPrefs() records the EULA
+        # state natively once native is up), as --disable-fre does in tests.
+        # Metrics and crash uploading stay off: they are only switched on by
+        # the FRE's checkbox or later in settings.
+        path = os.path.join(src, 'chrome/android/java/src/org/chromium/chrome/browser/firstrun/FirstRunFlowSequencer.java')
+        patch_file(path,
+                   '    public static boolean checkIfFirstRunIsNecessary(boolean preferLightweightFre, boolean isCct) {\n',
+                   '    public static boolean checkIfFirstRunIsNecessary(boolean preferLightweightFre, boolean isCct) {\n'
+                   '        // F-Droid build: no first-run screens (Terms of Service, metrics opt-in).\n'
+                   '        if (!FirstRunStatus.getFirstRunFlowComplete()) {\n'
+                   '            FirstRunStatus.setFirstRunFlowComplete(true);\n'
+                   '        }\n'
+                   '        if (true) return false;\n')
+        print('patched FirstRunFlowSequencer: no first-run experience', file=sys.stderr)
+    if 'credman' in names:
+        # On Android 14+ WebAuthn can go through the system Credential
+        # Manager, where passkey providers (password manager apps) answer.
+        # Chromium only does that when Play services is new enough, and with
+        # 'fido' the Play services FIDO2 path always fails. Skip the version
+        # check and send everything CredMan handles to it ("full" mode, what
+        # Chrome uses when a third-party password manager is chosen).
+        path = os.path.join(src, 'components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManSupportProvider.java')
+        patch_file(path, '        if (notSkippedBecauseInTests() && hasOldGmsVersion()) {\n',
+                   '        if (false && hasOldGmsVersion()) { // F-Droid build: no Play services check.\n')
+        patch_file(path, '                gpmInCredMan || isChrome3pPwmMode\n',
+                   '                true // F-Droid build: only CredMan, Play services FIDO2 is not there.\n')
+        print('patched CredManSupportProvider: Credential Manager without Play services', file=sys.stderr)
     if 'fido' in names:
         patch_fido(os.path.join(src, 'components/webauthn/android/java/src/org/chromium/components/webauthn/Fido2ApiCall.java'))
 
@@ -470,6 +518,45 @@ ANDROIDX_CONSTANTS = [
      'CustomTabsIntent.EXTRA_CONTEXT_PAGE_TITLE',
      '"androidx.browser.customtabs.extra.CONTEXT_PAGE_TITLE"'),
 ]
+
+# APIs Chromium uses from androidx snapshots that the release in place lacks:
+# (library dir, class in its jar, name the class must have, file, old, new).
+# Applied only when the release's class lacks that name, so a release that
+# has the API turns the patch off.
+ANDROIDX_API = [
+    # 160: the digital-credentials UI warning hint (credentials 1.7.0-SNAPSHOT;
+    # 1.7.0-alpha03 lacks it). The option goes to Play services'
+    # identitycredentials client, which 'nogms' never lets Chromium reach.
+    ('androidx_credentials_credentials', 'androidx/credentials/GetDigitalCredentialOption.class',
+     b'UI_WARNING_LEVEL_HINT',
+     'chrome/browser/webid/android/java/src/org/chromium/chrome/browser/webid/DigitalCredentialsPresentationDelegate.java',
+     '        int uiWarningLevelHint =\n'
+     '                warningLevel == DigitalIdentityUiWarningLevel.HINT_NO_ISSUES\n'
+     '                        ? GetDigitalCredentialOption.UI_WARNING_LEVEL_HINT_NO_ISSUES\n'
+     '                        : GetDigitalCredentialOption.UI_WARNING_LEVEL_HINT_CAUTION;\n'
+     '        GetDigitalCredentialOption option =\n'
+     '                new GetDigitalCredentialOption(request, uiWarningLevelHint);\n',
+     '        // F-Droid build: the androidx.credentials release has no UI warning hint.\n'
+     '        GetDigitalCredentialOption option = new GetDigitalCredentialOption(request);\n'),
+]
+
+
+def class_has(lib_dir, cls, name):
+    """Whether class cls in the .aar/.jar in lib_dir mentions name."""
+    import io
+    import zipfile
+    for f in sorted(os.listdir(lib_dir)):
+        if f.endswith('.aar'):
+            with zipfile.ZipFile(os.path.join(lib_dir, f)) as aar:
+                jar = zipfile.ZipFile(io.BytesIO(aar.read('classes.jar')))
+        elif f.endswith('.jar'):
+            jar = zipfile.ZipFile(os.path.join(lib_dir, f))
+        else:
+            continue
+        with jar:
+            if cls in jar.namelist():
+                return name in jar.read(cls)
+    sys.exit(f'{lib_dir}: {cls} not found')
 
 
 def patch_sliding_pane(src):
@@ -553,6 +640,18 @@ def androidx_releases(src, keep=()):
             with open(path, 'w') as f:
                 f.write(text.replace(old, new))
             print(f'androidx: {os.path.basename(path)}: {old} -> {new}', file=sys.stderr)
+    for lib, cls, name, path, old, new in ANDROIDX_API:
+        path = os.path.join(src, path)
+        lib_dir = os.path.join(src, 'third_party/androidx/cipd/libs', lib)
+        if not os.path.exists(path) or old not in open(path).read():
+            continue
+        if class_has(lib_dir, cls, name):
+            print(f'androidx: {os.path.basename(path)}: the release has {name.decode()}, not patched',
+                  file=sys.stderr)
+            continue
+        patch_file(path, old, new)
+        print(f'androidx: {os.path.basename(path)}: without {name.decode()} (not in the release)',
+              file=sys.stderr)
     if any(x.startswith('androidx.slidingpanelayout:slidingpanelayout ') for x in done):
         patch_sliding_pane(src)
     print(f'androidx: {len(done)} snapshots replaced with releases, {len(missing)} not on Google Maven',
